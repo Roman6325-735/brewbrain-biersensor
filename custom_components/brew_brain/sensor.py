@@ -45,6 +45,20 @@ def describe(name: str, raw: str):
     return None, None, "mdi:gauge", None
 
 
+def display_precision(name: str, dev_class):
+    """Nachkommastellen fuer die Anzeige."""
+    n = name.lower()
+    if n in ("sg", "gravity") or "gravity" in n:
+        return 3
+    if dev_class == SensorDeviceClass.VOLTAGE:
+        return 2
+    if dev_class == SensorDeviceClass.SIGNAL_STRENGTH:
+        return 0
+    if dev_class in (SensorDeviceClass.TEMPERATURE, SensorDeviceClass.HUMIDITY):
+        return 1
+    return None
+
+
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data[DOMAIN][entry.entry_id]
     known = set()
@@ -82,6 +96,7 @@ class BrewBrainSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_class = dev_class
         self._attr_icon = icon
         self._attr_entity_category = category
+        self._attr_suggested_display_precision = display_precision(sensor_type, dev_class)
         self._attr_name = f"{float_name} {sensor_type}"
         # gleiche unique_id wie die Original-Integration -> bestehende Entitaeten bleiben erhalten
         self._attr_unique_id = f"{float_id}_{sensor_type}"
