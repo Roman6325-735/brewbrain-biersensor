@@ -79,6 +79,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     # Status-Sensor pro Float ist immer da, damit man sieht, was los ist
     async_add_entities(
         [BrewBrainStatusSensor(coordinator, flt["id"], flt["name"]) for flt in coordinator.floats]
+        + [BrewBrainLastMeasurementSensor(coordinator, flt["id"], flt["name"]) for flt in coordinator.floats]
     )
     add_new_entities()
     entry.async_on_unload(coordinator.async_add_listener(add_new_entities))
@@ -150,3 +151,27 @@ class BrewBrainStatusSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self):
         fdata = (self.coordinator.data or {}).get(self.float_id) or {}
         return {"werte": sorted(fdata.get("measurements", {}))}
+
+
+class BrewBrainLastMeasurementSensor(CoordinatorEntity, SensorEntity):
+    """Zeitpunkt der letzten neuen Messung (wenn sich ein Portal-Wert geaendert hat).
+
+    Nach einem HA-Neustart startet der Zeitpunkt mit dem ersten Abruf.
+    """
+
+    _attr_icon = "mdi:clock-check-outline"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    def __init__(self, coordinator, float_id, float_name):
+        super().__init__(coordinator)
+        self.float_id = float_id
+        self._attr_name = f"{float_name} Letzte Messung"
+        self._attr_unique_id = f"{float_id}_last_measurement"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, float_id)}, name=float_name, manufacturer="Brew Brain", model="Float"
+        )
+
+    @property
+    def native_value(self):
+        fdata = (self.coordinator.data or {}).get(self.float_id) or {}
+        return fdata.get("last_measurement")

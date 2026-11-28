@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CLASS_BREW_LATES_MEASUREMENTS,
@@ -204,6 +205,9 @@ class BrewBrainCoordinator(DataUpdateCoordinator):
         self.api = api
         self.floats = floats
         self._logged_keys = set()
+        # Zeitpunkt, an dem sich die Messwerte zuletzt geaendert haben = letzte Float-Messung
+        self._fingerprint = {}
+        self._last_measurement = {}
 
     async def _async_update_data(self):
         try:
@@ -215,7 +219,13 @@ class BrewBrainCoordinator(DataUpdateCoordinator):
                 if new_keys:
                     _LOGGER.info("Brew Brain Float %s liefert Werte: %s", flt["name"], ", ".join(sorted(measurements)))
                     self._logged_keys |= new_keys
+                if measurements:
+                    fp = tuple(sorted((k, v.get("raw")) for k, v in measurements.items()))
+                    if fp != self._fingerprint.get(flt["id"]):
+                        self._fingerprint[flt["id"]] = fp
+                        self._last_measurement[flt["id"]] = dt_util.utcnow()
                 data[flt["id"]] = {"id": flt["id"], "name": flt["name"], "status": result["status"],
+                                  "last_measurement": self._last_measurement.get(flt["id"]),
                                   "measurements": measurements}
             return data
         except Exception as err:  # noqa: BLE001
