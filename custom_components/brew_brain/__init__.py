@@ -2,7 +2,7 @@
 
 import logging
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -108,6 +108,69 @@ def parse_latest_measurements(html: str) -> dict:
     return result
 
 
+ISO_RE = re.compile(r"(20\d\d)-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d))?(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?")
+EU_RE = re.compile(r"\b(\d{1,2})[-./](\d{1,2})[-./](20\d\d)[ ,T]+(\d{1,2}):(\d\d)(?::(\d\d))?")
+EPOCH_RE = re.compile(r"(?<!\d)(1[7-9]\d{8})(\d{3})?(?!\d)")
+AGO_RE = re.compile(
+    r"\b(a|an|one|\d+)\s+(second|minute|hour|day)s?\s+ago\b|\b(a few seconds|just now|now)\b", re.I)
+_UNIT = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
+
+
+def parse_measured_at(html: str, now: datetime, local_tz):
+    """Zeitpunkt der letzten Messung aus einer Portal-Seite schaetzen.
+
+    Gibt (datetime UTC, Genauigkeit in s, Quelle) zurueck oder (None, None, None).
+    Genommen wird der juengste plausible Zeitstempel (nicht in der Zukunft, max. 60 Tage alt).
+    """
+    limit_future = now + timedelta(minutes=10)
+    limit_past = now - timedelta(days=60)
+    candidates = []
+
+    def add(dt, src):
+        if dt is not None and limit_past <= dt <= limit_future:
+            candidates.append((dt, src))
+
+    for m in ISO_RE.finditer(html):
+        y, mo, d, h, mi, se, tzs = m.groups()
+        try:
+            dt = datetime(int(y), int(mo), int(d), int(h), int(mi), int(se or 0))
+        except ValueError:
+            continue
+        if tzs:
+            parsed = dt_util.parse_datetime(m.group(0).replace(" ", "T"))
+            add(dt_util.as_utc(parsed) if parsed else None, m.group(0))
+        else:
+            add(dt.replace(tzinfo=local_tz).astimezone(timezone.utc), m.group(0))
+    for m in EU_RE.finditer(html):
+        d, mo, y, h, mi, se = m.groups()
+        try:
+            dt = datetime(int(y), int(mo), int(d), int(h), int(mi), int(se or 0), tzinfo=local_tz)
+        except ValueError:
+            continue
+        add(dt.astimezone(timezone.utc), m.group(0))
+    for m in EPOCH_RE.finditer(html):
+        if html[max(0, m.start() - 3):m.start()].endswith(("v=", "t=", "_=", "?", "&")):
+            continue  # Cache-Buster in URLs ignorieren
+        try:
+            add(datetime.fromtimestamp(int(m.group(1)), tz=timezone.utc), m.group(0))
+        except (ValueError, OSError):
+            continue
+    if candidates:
+        dt, src = max(candidates, key=lambda c: c[0])
+        return min(dt, now), 60, src
+
+    # Nur relative Angabe ("3 hours ago") vorhanden
+    text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    m = AGO_RE.search(text)
+    if m:
+        if m.group(3):
+            return now, 60, m.group(0)
+        n = 1 if m.group(1).lower() in ("a", "an", "one") else int(m.group(1))
+        unit = _UNIT[m.group(2).lower()]
+        return now - timedelta(seconds=n * unit), unit, m.group(0)
+    return None, None, None
+
+
 class BrewBrainApi:
     """Kleiner Client fuer das Brewbrain-Webportal (kein offizielles API)."""
 
@@ -178,15 +241,16 @@ class BrewBrainApi:
             match = LATEST_URL_RE.search(page)
             found_url = match.group(0) if match else ""
 
-        if found_url:
-            data = parse_latest_measurements(await self.fetch(URL_BASE + found_url))
-        else:
+        latest_html = await self.fetch(URL_BASE + found_url) if found_url else ""
+        data = parse_latest_measurements(latest_html) if latest_html else {}
+        if not data:
             # Fallback: Block direkt auf der Float-Seite suchen
             data = parse_latest_measurements(page)
 
         if data:
             _LOGGER.debug("Float %s measurements: %s", float_id, data)
-            return {"status": f"ok ({len(data)} Werte)", "measurements": data}
+            return {"status": f"ok ({len(data)} Werte)", "measurements": data,
+                    "latest_html": latest_html, "page_html": page}
 
         title = soup.title.get_text(strip=True) if soup.title else "?"
         if not found_url:
@@ -208,6 +272,7 @@ class BrewBrainCoordinator(DataUpdateCoordinator):
         # Zeitpunkt, an dem sich die Messwerte zuletzt geaendert haben = letzte Float-Messung
         self._fingerprint = {}
         self._last_measurement = {}
+        self._time_source_logged = {}
 
     async def _async_update_data(self):
         try:
@@ -220,13 +285,33 @@ class BrewBrainCoordinator(DataUpdateCoordinator):
                     _LOGGER.info("Brew Brain Float %s liefert Werte: %s", flt["name"], ", ".join(sorted(measurements)))
                     self._logged_keys |= new_keys
                 if measurements:
-                    fp = tuple(sorted((k, v.get("raw")) for k, v in measurements.items()))
-                    if fp != self._fingerprint.get(flt["id"]):
-                        self._fingerprint[flt["id"]] = fp
-                        self._last_measurement[flt["id"]] = dt_util.utcnow()
+                    self._update_last_measurement(flt, result, measurements)
                 data[flt["id"]] = {"id": flt["id"], "name": flt["name"], "status": result["status"],
                                   "last_measurement": self._last_measurement.get(flt["id"]),
                                   "measurements": measurements}
             return data
         except Exception as err:  # noqa: BLE001
             raise UpdateFailed(f"Error fetching data: {err}") from err
+
+    def _update_last_measurement(self, flt, result, measurements):
+        """Messzeit aus dem Portal lesen, nicht den Abrufzeitpunkt nehmen."""
+        fid = flt["id"]
+        now = dt_util.utcnow()
+        local_tz = dt_util.get_time_zone(self.hass.config.time_zone) or timezone.utc
+        when, accuracy, src = parse_measured_at(result.get("latest_html") or "", now, local_tz)
+        if when is None:
+            when, accuracy, src = parse_measured_at(result.get("page_html") or "", now, local_tz)
+        if src and src != self._time_source_logged.get(fid):
+            _LOGGER.info("Float %s: Messzeit aus Portal '%s' -> %s", flt["name"], src, when)
+            self._time_source_logged[fid] = src
+        fp = tuple(sorted((k, v.get("raw")) for k, v in measurements.items()))
+        prev = self._last_measurement.get(fid)
+        changed = fp != self._fingerprint.get(fid)
+        self._fingerprint[fid] = fp
+        if when is not None:
+            # Grobe Angaben ("3 hours ago") nur uebernehmen, wenn sie deutlich abweichen -> kein Springen
+            if prev is None or changed or abs((when - prev).total_seconds()) >= accuracy:
+                self._last_measurement[fid] = when
+        elif changed and prev is not None:
+            # Keine Zeit im Portal gefunden: Wertewechsel waehrend HA laeuft = neue Messung
+            self._last_measurement[fid] = now
