@@ -120,7 +120,16 @@ class BrewBrainApi:
         async with self._session.post(URL_LOGIN, data=payload) as resp:
             if resp.status != 200:
                 raise BrewBrainAuthError(f"Login failed with HTTP {resp.status}")
-        _LOGGER.debug("Logged into Brew Brain")
+            final_url = str(resp.url)
+            # Backup: Session-Cookie auch manuell uebernehmen (wie die Original-Integration)
+            raw_cookie = resp.headers.get("Set-Cookie")
+            if raw_cookie and "=" in raw_cookie:
+                name, _, value = raw_cookie.split(";")[0].partition("=")
+                self._session.cookie_jar.update_cookies({name.strip(): value.strip()}, resp.url)
+        cookies = [c.key for c in self._session.cookie_jar]
+        _LOGGER.debug("Login done, final URL %s, cookies %s", final_url, cookies)
+        if not cookies:
+            _LOGGER.warning("Brew Brain Login: kein Session-Cookie erhalten (Benutzername/Passwort pruefen)")
 
     async def _fetch(self, url: str) -> str:
         async with self._session.post(url) as resp:
@@ -144,6 +153,9 @@ class BrewBrainApi:
     async def list_floats(self) -> list:
         soup = BeautifulSoup(await self.fetch(URL_FLOATS), "html.parser")
         floats = []
+        if not soup.find_all("div", class_=CLASS_FLOAT_IDENTIFIER):
+            _LOGGER.warning("Brew Brain: keine Floats auf %s gefunden (Seitentitel '%s'). Login ok?",
+                            URL_FLOATS, soup.title.get_text(strip=True) if soup.title else "?")
         for div in soup.find_all("div", class_=CLASS_FLOAT_IDENTIFIER):
             a_el = div.find("a")
             if a_el is None or not a_el.get("href"):
@@ -152,21 +164,38 @@ class BrewBrainApi:
         return floats
 
     async def fetch_float_data(self, float_id: str) -> dict:
+        """Messwerte eines Floats holen. Ergebnis: {"status": str, "measurements": {...}}"""
         page = await self.fetch(URL_FLOAT + float_id)
         soup = BeautifulSoup(page, "html.parser")
         found_url = ""
         for script in soup.find_all("script"):
-            if script.string:
-                matches = LATEST_URL_RE.findall(script.string)
-                if matches:
-                    found_url = matches[-1]
+            text = script.string or script.get_text() or ""
+            matches = LATEST_URL_RE.findall(text)
+            if matches:
+                found_url = matches[-1]
         if not found_url:
-            # Kein aktiver Brew -> keine "latest measurements" auf der Seite
-            _LOGGER.debug("No latest-measurements URL for float %s (no active brew?)", float_id)
-            return {}
-        data = parse_latest_measurements(await self.fetch(URL_BASE + found_url))
-        _LOGGER.debug("Float %s measurements: %s", float_id, data)
-        return data
+            match = LATEST_URL_RE.search(page)
+            found_url = match.group(0) if match else ""
+
+        if found_url:
+            data = parse_latest_measurements(await self.fetch(URL_BASE + found_url))
+        else:
+            # Fallback: Block direkt auf der Float-Seite suchen
+            data = parse_latest_measurements(page)
+
+        if data:
+            _LOGGER.debug("Float %s measurements: %s", float_id, data)
+            return {"status": f"ok ({len(data)} Werte)", "measurements": data}
+
+        title = soup.title.get_text(strip=True) if soup.title else "?"
+        if not found_url:
+            _LOGGER.warning(
+                "Float %s: keine 'latestMeasurements'-Adresse auf %s gefunden (Seitentitel '%s'). "
+                "Laeuft im Portal ein aktiver Brew?", float_id, URL_FLOAT + float_id, title)
+            return {"status": "kein aktiver Brew / keine Messwerte", "measurements": {}}
+        _LOGGER.warning("Float %s: Seite %s enthaelt keine Messwerte (Block '%s' fehlt oder leer)",
+                        float_id, found_url, CLASS_MEASUREMENT)
+        return {"status": "Messwerte-Block leer", "measurements": {}}
 
 
 class BrewBrainCoordinator(DataUpdateCoordinator):
@@ -180,12 +209,14 @@ class BrewBrainCoordinator(DataUpdateCoordinator):
         try:
             data = {}
             for flt in self.floats:
-                measurements = await self.api.fetch_float_data(flt["id"])
+                result = await self.api.fetch_float_data(flt["id"])
+                measurements = result["measurements"]
                 new_keys = set(measurements) - self._logged_keys
                 if new_keys:
                     _LOGGER.info("Brew Brain Float %s liefert Werte: %s", flt["name"], ", ".join(sorted(measurements)))
                     self._logged_keys |= new_keys
-                data[flt["id"]] = {"id": flt["id"], "name": flt["name"], "measurements": measurements}
+                data[flt["id"]] = {"id": flt["id"], "name": flt["name"], "status": result["status"],
+                                  "measurements": measurements}
             return data
         except Exception as err:  # noqa: BLE001
             raise UpdateFailed(f"Error fetching data: {err}") from err

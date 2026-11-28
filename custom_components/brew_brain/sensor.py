@@ -62,6 +62,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
         if new:
             async_add_entities(new)
 
+    # Status-Sensor pro Float ist immer da, damit man sieht, was los ist
+    async_add_entities(
+        [BrewBrainStatusSensor(coordinator, flt["id"], flt["name"]) for flt in coordinator.floats]
+    )
     add_new_entities()
     entry.async_on_unload(coordinator.async_add_listener(add_new_entities))
 
@@ -105,3 +109,29 @@ class BrewBrainSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self):
         meas = self._meas()
         return {"portal_text": meas.get("raw")} if meas else None
+
+
+class BrewBrainStatusSensor(CoordinatorEntity, SensorEntity):
+    """Zeigt, ob das Portal Messwerte liefert (z. B. 'kein aktiver Brew')."""
+
+    _attr_icon = "mdi:information-outline"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, float_id, float_name):
+        super().__init__(coordinator)
+        self.float_id = float_id
+        self._attr_name = f"{float_name} Status"
+        self._attr_unique_id = f"{float_id}_portal_status"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, float_id)}, name=float_name, manufacturer="Brew Brain", model="Float"
+        )
+
+    @property
+    def native_value(self):
+        fdata = (self.coordinator.data or {}).get(self.float_id) or {}
+        return fdata.get("status")
+
+    @property
+    def extra_state_attributes(self):
+        fdata = (self.coordinator.data or {}).get(self.float_id) or {}
+        return {"werte": sorted(fdata.get("measurements", {}))}
