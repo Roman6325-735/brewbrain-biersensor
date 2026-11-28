@@ -1,0 +1,17 @@
+{
+  "domain": "brew_brain",
+  "name": "BrewBrain (BierSensor)",
+  "codeowners": [
+    "@plleopart"
+  ],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/Roman6325-735/brewbrain-biersensor",
+  "integration_type": "hub",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/Roman6325-735/brewbrain-biersensor/issues",
+  "requirements": [
+    "beautifulsoup4==4.15.0"
+  ],
+  "version": "0.3.0-biersensor"
+}
