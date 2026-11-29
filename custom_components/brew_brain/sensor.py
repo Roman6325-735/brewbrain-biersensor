@@ -50,6 +50,8 @@ def display_precision(name: str, dev_class):
     n = name.lower()
     if n in ("sg", "gravity") or "gravity" in n:
         return 3
+    if "plato" in n or "stammw" in n:
+        return 1
     if dev_class == SensorDeviceClass.VOLTAGE:
         return 2
     if dev_class == SensorDeviceClass.SIGNAL_STRENGTH:

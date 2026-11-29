@@ -171,6 +171,76 @@ def parse_measured_at(html: str, now: datetime, local_tz):
     return None, None, None
 
 
+# Namens-/Rohtext-Muster fuer die Dichte-Messung (SG oder Plato)
+GRAVITY_NAMES = ("sg", "gravity", "dichte")
+PLATO_NAMES = ("plato", "stammw", "°p")
+
+
+def sg_to_plato(sg):
+    """SG -> Grad Plato (ASBC-Standardformel)."""
+    return -616.868 + 1111.14 * sg - 630.272 * sg ** 2 + 135.997 * sg ** 3
+
+
+def plato_to_sg(p):
+    """Grad Plato -> SG (uebliche Umkehrformel)."""
+    return 1.0 + p / (258.6 - (p / 258.2) * 227.1)
+
+
+def normalize_gravity(measurements):
+    """Dichte-Messung vereinheitlichen: liefert immer 'SG' UND 'Plato'.
+
+    Das Portal kann auf SG oder Plato stehen. Der gelieferte Wert gilt als
+    massgeblich fuer seine Einheit, die jeweils andere wird umgerechnet. So
+    gibt es immer die festen Sensoren sensor.<id>_sg und sensor.<id>_plato,
+    egal was im Portal eingestellt ist.
+    """
+    # Dichte-Messung finden (unter irgendeinem Namen)
+    gmeas = None
+    is_plato = None
+    for name, meas in list(measurements.items()):
+        n = name.lower()
+        raw = (meas.get("raw") or "").lower()
+        v = meas.get("value")
+        if any(k in n for k in PLATO_NAMES) or "°p" in raw:
+            gmeas, is_plato = meas, True
+            measurements.pop(name, None)
+            break
+        if any(k in n for k in GRAVITY_NAMES) or raw.endswith("sg"):
+            gmeas, is_plato = meas, False
+            measurements.pop(name, None)
+            break
+    if gmeas is None:
+        # nach Wertebereich raten
+        for name, meas in list(measurements.items()):
+            n = name.lower()
+            if any(x in n for x in ("temp", "volt", "batt", "rssi", "wifi", "signal", "rh", "humid")):
+                continue
+            v = meas.get("value")
+            if v is None:
+                continue
+            if 0.98 <= v <= 1.2:
+                gmeas, is_plato = meas, False
+                measurements.pop(name, None)
+                break
+            if 1.5 < v <= 45:
+                gmeas, is_plato = meas, True
+                measurements.pop(name, None)
+                break
+    if gmeas is None or gmeas.get("value") is None:
+        return measurements
+
+    val = gmeas["value"]
+    if is_plato:
+        plato = val
+        sg = plato_to_sg(plato)
+    else:
+        sg = val
+        plato = sg_to_plato(sg)
+    measurements["SG"] = {"value": round(sg, 4), "raw": f"{sg:.4f} SG"}
+    measurements["Plato"] = {"value": round(plato, 2), "raw": f"{plato:.2f} °P"}
+    return measurements
+
+
 class BrewBrainApi:
     """Kleiner Client fuer das Brewbrain-Webportal (kein offizielles API)."""
 
@@ -246,6 +316,7 @@ class BrewBrainApi:
         if not data:
             # Fallback: Block direkt auf der Float-Seite suchen
             data = parse_latest_measurements(page)
+        data = normalize_gravity(data)
 
         if data:
             _LOGGER.debug("Float %s measurements: %s", float_id, data)
